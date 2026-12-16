@@ -3,14 +3,19 @@ import hashlib, ssl, certifi, requests, tempfile, os
 
 # ใบรับรองตัวกลางของ Let's Encrypt ที่เซิร์ฟเวอร์ Air4Thai ไม่ได้ส่งมา
 # ตรวจลายนิ้วมือ (SHA-256) ก่อนใช้ เพื่อกันใบรับรองปลอม
+# มีครบ YR1-YR3 เพราะ Let's Encrypt สุ่มเลือกตัวที่ใช้เซ็นทุกครั้งที่ต่ออายุ
 INTERMEDIATES = {
     "http://yr1.i.lencr.org/": "13949634d99cd6fd6aa80bc034fefacceb1969feef986586713ecdbb05758d3f",
+    "http://yr2.i.lencr.org/": "238b85a0099c65b970477d5724f1a1d475ce5058cffe4efa8733899bdb863c47",
+    "http://yr3.i.lencr.org/": "35500cb63b8d9769528d65d87220f51c069807a595acbf2fb6eca38fbe0a4bd2",
     "http://yr.i.lencr.org/":  "072639d0b140d5bffae16ad9c3f6cc6086040621f51ee61a6d46a8915c07cf76",
 }
 
 pems = []
 for cert_url, expected in INTERMEDIATES.items():
-    der = requests.get(cert_url, timeout=30).content
+    resp = requests.get(cert_url, timeout=30)
+    resp.raise_for_status()
+    der = resp.content
     actual = hashlib.sha256(der).hexdigest()
     if actual != expected:
         raise ValueError(f"ลายนิ้วมือไม่ตรง: {cert_url}")
