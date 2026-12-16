@@ -4,6 +4,8 @@ from pyspark.sql.window import Window
 
 dbutils.widgets.text("catalog", "air_quality")  # job parameter; dev target uses air_quality_dev
 CATALOG = dbutils.widgets.get("catalog")
+dbutils.widgets.text("run_stream", "true")  # demo 99 ใช้ "false": โหลดแค่ฟังก์ชัน ไม่แตะตารางจริง
+RUN_STREAM = dbutils.widgets.get("run_stream") == "true"
 BRONZE_TABLE = f"{CATALOG}.bronze.air4thai_aqi"
 DIM_TABLE = f"{CATALOG}.silver.dim_station"
 CHECKPOINT = f"/Volumes/{CATALOG}/silver/checkpoints/dim_station"
@@ -39,11 +41,11 @@ def prepare_stations(df):
             F.col("areaEN").alias("area_en"),
             province_from_area(F.col("areaTH"), F.col("stationType")).alias("province_th"),
             F.col("stationType").alias("station_type"),
-            F.col("lat").cast("double").alias("lat"),
-            F.col("long").cast("double").alias("lon"),
+            F.expr("try_cast(lat AS double)").alias("lat"),  # try_cast: ANSI ไม่ error ทั้ง batch
+            F.expr("try_cast(long AS double)").alias("lon"),
             F.regexp_extract("_source_file", r"(\d{8}_\d{6})", 1).alias("fetched_str"),
         )
-        .withColumn("valid_from", F.expr("to_timestamp_ntz(fetched_str, 'yyyyMMdd_HHmmss')"))
+        .withColumn("valid_from", F.expr("CAST(try_to_timestamp(fetched_str, 'yyyyMMdd_HHmmss') AS TIMESTAMP_NTZ)"))
         .drop("fetched_str")
         .filter(F.col("station_id").isNotNull() & F.col("valid_from").isNotNull())
         .withColumn("attr_hash", F.sha2(F.to_json(F.struct(*TRACKED_COLS)), 256))
@@ -116,16 +118,17 @@ CREATE TABLE IF NOT EXISTS {DIM_TABLE} (
 )
 """)
 
-query = (
-    spark.readStream.table(BRONZE_TABLE)
-    .writeStream
-    .foreachBatch(upsert_dim_station)
-    .option("checkpointLocation", CHECKPOINT)
-    .trigger(availableNow=True)
-    .start()
-)
-query.awaitTermination()
-print("เสร็จแล้ว เขียนลง", DIM_TABLE)
+if RUN_STREAM:
+    query = (
+        spark.readStream.table(BRONZE_TABLE)
+        .writeStream
+        .foreachBatch(upsert_dim_station)
+        .option("checkpointLocation", CHECKPOINT)
+        .trigger(availableNow=True)
+        .start()
+    )
+    query.awaitTermination()
+    print("เสร็จแล้ว เขียนลง", DIM_TABLE)
 
 # COMMAND ----------
 

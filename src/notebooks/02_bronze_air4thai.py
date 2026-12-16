@@ -39,6 +39,7 @@ bronze = (
 query = (
     bronze.writeStream
     .option("checkpointLocation", CHECKPOINT)
+    .option("mergeSchema", "true")   # Air4Thai เพิ่ม field ใหม่ -> Auto Loader เพิ่มคอลัมน์ ตาราง Delta ต้องรับได้
     .trigger(availableNow=True)
     .toTable(TARGET_TABLE)
 )

@@ -51,4 +51,4 @@ jobs:
 
       - name: Skip notice
         if: env.DATABRICKS_TOKEN == ''
-        run: echo "DATABRICKS_HOST / DATABRICKS_TOKEN secrets not set - skipping bundle validate/deploy."
+        run: echo "::warning title=Bundle not validated::DATABRICKS_HOST / DATABRICKS_TOKEN secrets not set - databricks bundle validate/deploy did not run."

@@ -90,6 +90,10 @@ print("catalog:", CATALOG)
 # MAGIC   ON s.station_id = d.station_id AND d.is_current
 # MAGIC WHERE s.pm25 IS NOT NULL
 # MAGIC   AND NOT s.is_stale
+# MAGIC   -- แสดงเฉพาะค่าที่ยังสด: สถานีที่เซนเซอร์ดับไปแล้วไม่ควรค้างบนแผนที่เป็น "ค่าล่าสุด"
+# MAGIC   -- (ใช้เวอร์ชันปัจจุบันของสถานีได้ เพราะค่าอายุไม่เกิน 3 ชม.)
+# MAGIC   AND s.measured_at >= convert_timezone('Asia/Bangkok', current_timestamp())
+# MAGIC                        - INTERVAL 3 HOURS
 # MAGIC QUALIFY ROW_NUMBER() OVER (PARTITION BY s.station_id ORDER BY s.measured_at DESC) = 1
 # MAGIC
 
