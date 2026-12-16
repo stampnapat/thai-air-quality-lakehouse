@@ -23,8 +23,8 @@ import pandas as pd
 import requests
 
 dbutils.widgets.text("catalog", "air_quality")
-dbutils.widgets.text("start_date", "")  # ว่าง = ต่อจากวันล่าสุดที่มี (ย้อน 2 วัน) หรือ FIRST_DATE ถ้ายังไม่มีตาราง
-dbutils.widgets.text("end_date", "")  # ว่าง = เมื่อวาน (เวลาไทย)
+dbutils.widgets.text("start_date", "")  # ว่าง = แต่ละสถานีต่อจากวันล่าสุดของตัวเอง (ดึงซ้ำ 2 วัน) หรือ FIRST_DATE ถ้ายังไม่มีข้อมูล
+dbutils.widgets.text("end_date", "")  # ว่าง = เมื่อวาน (เวลาไทย) และไม่เกินเมื่อวานเสมอ
 
 CATALOG = dbutils.widgets.get("catalog")
 BKK = timezone(timedelta(hours=7))
@@ -33,7 +33,7 @@ BATCH_SIZE = 50  # Open-Meteo รับหลายพิกัดในคำ�
 RAW_DIR = f"/Volumes/{CATALOG}/raw/landing/open_meteo"
 MODEL_TABLE = f"{CATALOG}.silver.pm25_model_hourly"
 FIRST_DATE = "2025-11-01"  # จุดเริ่มประวัติย้อนหลังรอบแรก
-OVERLAP_DAYS = 2           # ดึงซ้ำ 2 วันล่าสุดเผื่อแบบจำลองปรับค่า (MERGE กันซ้ำ)
+OVERLAP_DAYS = 2           # ดึงซ้ำ 2 วันล่าสุดที่มีอยู่แล้ว เผื่อแบบจำลองปรับค่า (MERGE กันซ้ำ)
 
 
 def chunks(items, size):
@@ -64,6 +64,36 @@ def fetch_batch(stations, start, end, attempts=3):
             time.sleep(10 * i)
 
 
+def clamp_end_date(requested, today):
+    """วันสุดท้ายที่ดึงได้คือเมื่อวาน: วันนี้/อนาคต API ให้ค่าพยากรณ์ ไม่ใช่ประวัติ"""
+    yesterday = today - timedelta(days=1)
+    if not requested:
+        return yesterday
+    return min(date.fromisoformat(requested), yesterday)
+
+
+def plan_fetch_ranges(stations, end, first_date=FIRST_DATE, overlap_days=OVERLAP_DAYS,
+                      start_override=""):
+    """จัดกลุ่มสถานีตามวันเริ่มดึง {start_date: [station, ...]}
+
+    แต่ละสถานีต่อจากวันล่าสุดของตัวเอง (last_date) ไม่ใช่วันล่าสุดของทั้งตาราง สถานีที่เพิ่ง
+    เข้ามาใหม่ (last_date = None) จึงได้ประวัติตั้งแต่ first_date สถานีที่ไม่มีอะไรต้องดึง
+    (วันเริ่ม > end) ถูกข้าม
+    """
+    plan = {}
+    for st in stations:
+        if start_override:
+            start = date.fromisoformat(start_override)
+        elif st.get("last_date"):
+            start = st["last_date"] - timedelta(days=overlap_days - 1)
+        else:
+            start = date.fromisoformat(first_date)
+        if start > end:
+            continue
+        plan.setdefault(start.isoformat(), []).append(st)
+    return plan
+
+
 def to_rows(stations, results):
     """แปลงผลลัพธ์ API เป็นแถว (station_id, measured_at, pm25)"""
     rows = []
@@ -77,33 +107,40 @@ def to_rows(stations, results):
 
 # COMMAND ----------
 
-end_date = dbutils.widgets.get("end_date") or (datetime.now(BKK).date() - timedelta(days=1)).isoformat()
-start_date = dbutils.widgets.get("start_date")
-if not start_date:
-    # รอบรายวัน: ดึงเฉพาะช่วงใหม่ แทนการดึงทั้งปีซ้ำ
-    last = (spark.sql(f"SELECT MAX(measured_date) AS d FROM {MODEL_TABLE}").first().d
-            if spark.catalog.tableExists(MODEL_TABLE) else None)
-    start_date = (last - timedelta(days=OVERLAP_DAYS)).isoformat() if last else FIRST_DATE
+end_date = clamp_end_date(dbutils.widgets.get("end_date"), datetime.now(BKK).date())
 
+# วันล่าสุดที่มีของแต่ละสถานี (สถานีใหม่ = NULL -> ดึงตั้งแต่ FIRST_DATE)
+last_dates = (f"""LEFT JOIN (SELECT station_id, MAX(measured_date) AS last_date
+                             FROM {MODEL_TABLE} GROUP BY station_id) m USING (station_id)"""
+              if spark.catalog.tableExists(MODEL_TABLE) else "")
 stations = [r.asDict() for r in spark.sql(f"""
-    SELECT station_id, lat, lon FROM {CATALOG}.silver.dim_station
+    SELECT station_id, lat, lon, {"m.last_date" if last_dates else "CAST(NULL AS DATE) AS last_date"}
+    FROM {CATALOG}.silver.dim_station {last_dates}
     WHERE is_current AND lat IS NOT NULL AND lon IS NOT NULL
 """).collect()]
-print(f"สถานี {len(stations)} แห่ง ช่วง {start_date} ถึง {end_date}")
+plan = plan_fetch_ranges(stations, end_date, start_override=dbutils.widgets.get("start_date"))
+print(f"สถานี {len(stations)} แห่ง ถึง {end_date}:",
+      {start: len(group) for start, group in sorted(plan.items())} or "ไม่มีอะไรใหม่")
 
 spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.raw.landing")
 run_dir = f"{RAW_DIR}/run={datetime.now(BKK):%Y%m%d_%H%M%S}"
 dbutils.fs.mkdirs(run_dir)
 
 all_rows = []
-for n, batch in enumerate(chunks(stations, BATCH_SIZE), start=1):
-    results = fetch_batch(batch, start_date, end_date)
-    # Bronze: เก็บคำตอบดิบไว้ก่อนแปลง (ย้อนตรวจ/รันใหม่ได้)
-    dbutils.fs.put(f"{run_dir}/batch_{n:02d}.json",
-                   json.dumps({"stations": batch, "results": results}), overwrite=True)
-    all_rows.extend(to_rows(batch, results))
-    print(f"batch {n}: {len(batch)} สถานี")
-    time.sleep(1)  # สุภาพกับ API ฟรี
+n = 0
+for start, group in sorted(plan.items()):
+    for batch in chunks(group, BATCH_SIZE):
+        n += 1
+        api_batch = [{k: st[k] for k in ("station_id", "lat", "lon")} for st in batch]
+        results = fetch_batch(api_batch, start, end_date.isoformat())
+        # Bronze: เก็บคำตอบดิบไว้ก่อนแปลง (ย้อนตรวจ/รันใหม่ได้)
+        dbutils.fs.put(f"{run_dir}/batch_{n:02d}.json",
+                       json.dumps({"stations": api_batch, "start_date": start,
+                                   "end_date": end_date.isoformat(), "results": results}),
+                       overwrite=True)
+        all_rows.extend(to_rows(api_batch, results))
+        print(f"batch {n}: {len(batch)} สถานี ตั้งแต่ {start}")
+        time.sleep(1)  # สุภาพกับ API ฟรี
 
 print(f"ได้ {len(all_rows):,} แถว")
 
@@ -125,7 +162,8 @@ COMMENT 'PM2.5 รายชั่วโมงย้อนหลังจาก�
 
 pdf = pd.DataFrame(all_rows, columns=["station_id", "measured_at_str", "pm25_model"])
 updates = (
-    spark.createDataFrame(pdf)
+    # schema ชัดเจน: รอบที่ไม่มีอะไรใหม่ (DataFrame ว่าง) ก็ยัง MERGE และสร้าง Gold ต่อได้
+    spark.createDataFrame(pdf, "station_id STRING, measured_at_str STRING, pm25_model DOUBLE")
     .selectExpr("station_id",
                 "to_timestamp_ntz(measured_at_str, \"yyyy-MM-dd'T'HH:mm\") AS measured_at",
                 "pm25_model")

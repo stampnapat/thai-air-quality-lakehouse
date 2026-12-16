@@ -30,11 +30,12 @@ def prepare(spark, rows):
     return nb["prepare_stations"](spark.createDataFrame(rows, STATION_SCHEMA))
 
 
-def test_prepare_stations_keeps_latest_version_per_station(spark):
-    rows = [station("o64", "18.1", "20261123_141500"), station("o64", "18.9", "20261125_091500")]
-    out = prepare(spark, rows).collect()
-    assert len(out) == 1
-    assert out[0].lat == 18.9 and out[0].province_th == "ลำปาง"
+def test_prepare_stations_keeps_every_version_in_a_batch(spark):
+    rows = [station("o64", "18.1", "20261123_141500"), station("o64", "18.1", "20261124_141500"),
+            station("o64", "18.9", "20261125_091500")]
+    out = sorted(prepare(spark, rows).collect(), key=lambda r: r.run_no)
+    # the repeat on 11-24 is the same version, so only 2 runs; each starts at its first fetch
+    assert [(r.run_no, r.lat, r.valid_from.day) for r in out] == [(1, 18.1, 23), (2, 18.9, 25)]
 
 
 def test_attr_hash_changes_when_station_moves(spark):
@@ -43,3 +44,42 @@ def test_attr_hash_changes_when_station_moves(spark):
     h = {r.station_id: r.attr_hash for r in prepare(spark, rows).collect()}
     assert h["a"] == h["c"]  # same attributes, different fetch time -> same hash
     assert h["a"] != h["b"]  # the station moved -> new SCD2 version
+
+
+# --- SCD2 MERGE: same history whether files arrive one per batch or all at once ------
+
+DIM_DDL = """
+CREATE TABLE {name} (
+  station_sk BIGINT GENERATED ALWAYS AS IDENTITY, station_id STRING NOT NULL,
+  name_th STRING, name_en STRING, area_th STRING, area_en STRING, province_th STRING,
+  station_type STRING, lat DOUBLE, lon DOUBLE, attr_hash STRING,
+  valid_from TIMESTAMP_NTZ NOT NULL, valid_to TIMESTAMP_NTZ, is_current BOOLEAN NOT NULL
+) USING delta
+"""
+
+MOVES = [station("o64", "18.1", "20261123_101500"), station("o64", "18.5", "20261123_111500"),
+         station("o64", "18.5", "20261123_121500"), station("o64", "18.9", "20261123_131500")]
+
+
+def _history(spark, name, batches):
+    spark.sql(f"DROP TABLE IF EXISTS {name}")
+    spark.sql(DIM_DDL.format(name=name))
+    for rows in batches:
+        nb["upsert_dim_station"](spark.createDataFrame(rows, STATION_SCHEMA), 0, target_table=name)
+    return [(r.lat, r.valid_from.hour, r.valid_to.hour if r.valid_to else None, r.is_current)
+            for r in spark.table(name).orderBy("valid_from").collect()]
+
+
+EXPECTED = [(18.1, 10, 11, False), (18.5, 11, 13, False), (18.9, 13, None, True)]
+
+
+def test_scd2_one_file_per_batch(spark):
+    assert _history(spark, "dim_hourly", [[r] for r in MOVES]) == EXPECTED
+
+
+def test_scd2_all_files_in_one_batch_keeps_every_move(spark):
+    assert _history(spark, "dim_backlog", [MOVES]) == EXPECTED
+
+
+def test_scd2_replay_is_idempotent(spark):
+    assert _history(spark, "dim_replay", [MOVES, MOVES, MOVES[1:3]]) == EXPECTED

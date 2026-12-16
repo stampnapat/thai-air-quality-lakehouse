@@ -19,7 +19,8 @@ resources:
         on_failure:
           - ${workspace.current_user.userName}
       tasks:
-        # Rebuilt daily: cheap (~800 rows), and picks up holidays the cabinet adds.
+        # Rebuilt daily: cheap (~1,100 rows). Installs the latest `holidays`, so cabinet-added
+        # holidays appear once the library ships them.
         - task_key: silver_dim_date
           notebook_task:
             notebook_path: ../src/notebooks/08_silver_dim_date.py

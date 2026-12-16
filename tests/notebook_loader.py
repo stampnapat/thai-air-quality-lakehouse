@@ -51,3 +51,15 @@ def load_definitions(notebook: str, **overrides) -> dict:
     exec(compile(tree, notebook, "exec"), namespace)
     namespace.update(overrides)
     return namespace
+
+
+def sql_cells(notebook: str) -> list[str]:
+    """Return the `%sql` cells of a Databricks source notebook, in order."""
+    source = (NOTEBOOK_DIR / f"{notebook}.py").read_text(encoding="utf-8")
+    cells = []
+    for cell in source.split("# COMMAND ----------"):
+        lines = [ln[len("# MAGIC"):].removeprefix(" ") for ln in cell.strip().splitlines()
+                 if ln.startswith("# MAGIC")]
+        if lines and lines[0].strip() == "%sql":
+            cells.append("\n".join(lines[1:]))
+    return cells

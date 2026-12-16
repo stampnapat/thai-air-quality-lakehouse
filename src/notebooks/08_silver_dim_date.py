@@ -9,14 +9,16 @@
 # MAGIC - **ฤดูกาล** ตามกรมอุตุนิยมวิทยา: ร้อน 16 ก.พ.–15 พ.ค., ฝน 16 พ.ค.–15 ต.ค., หนาว 16 ต.ค.–15 ก.พ.
 # MAGIC - **ฤดูหมอกควัน** (`is_haze_season`): 1 ม.ค.–30 เม.ย. ช่วงที่ภาคเหนือเผาและค่าฝุ่นสูงสุด
 # MAGIC   (ข้อมูลแบบจำลองในโปรเจกต์นี้: เชียงใหม่สูงสุดเดือนเมษายน)
-# MAGIC - **วันหยุดราชการ** จากไลบรารี `holidays` (MIT) ซึ่งรวมวันพระตามปฏิทินจันทรคติ วันหยุดชดเชย
-# MAGIC   และวันหยุดพิเศษที่ ครม. ประกาศ ไม่ต้องพิมพ์วันหยุดเองทุกปี
+# MAGIC - **วันหยุดราชการ** จากไลบรารี `holidays` (MIT) หมวด public + government ซึ่งรวมวันพระตาม
+# MAGIC   ปฏิทินจันทรคติ วันหยุดชดเชย วันพืชมงคล และวันหยุดพิเศษที่ ครม. ประกาศ ไม่ต้องพิมพ์วันหยุดเองทุกปี
+# MAGIC   ติดตั้งเวอร์ชันล่าสุดทุกครั้งที่รัน (ไม่ pin) วันหยุดที่ ครม. เพิ่มจึงเข้ามาเมื่อไลบรารีออกรุ่นใหม่
+# MAGIC - **สัปดาห์ ISO** ใช้คู่ `iso_year` + `iso_week` เสมอ (29-31 ธ.ค. 2025 คือสัปดาห์ 1 ของปี ISO 2026)
 # MAGIC
-# MAGIC ตารางเล็ก (ประมาณ 800 แถว) และคำนวณได้จากสูตรล้วน จึงสร้างใหม่ทั้งตารางทุกครั้ง (idempotent)
+# MAGIC ตารางเล็ก (ประมาณ 1,100 แถว) และคำนวณได้จากสูตรล้วน จึงสร้างใหม่ทั้งตารางทุกครั้ง (idempotent)
 
 # COMMAND ----------
 
-# MAGIC %pip install holidays==0.109
+# MAGIC %pip install "holidays>=0.111"
 
 # COMMAND ----------
 
@@ -61,9 +63,12 @@ def fiscal_year_th(d: date) -> int:
 
 
 def thai_holidays(start: str, end: str) -> dict:
-    """{date: ชื่อวันหยุด} วันหยุดราชการ (public) รวมวันชดเชยและวันหยุดพิเศษ"""
+    """{date: ชื่อวันหยุด} วันหยุดราชการ รวมวันชดเชยและวันหยุดพิเศษ
+
+    ค่าเริ่มต้นของไลบรารีคือหมวด public อย่างเดียว ซึ่งไม่มีวันพืชมงคล (หมวด government)
+    """
     years = range(int(start[:4]), int(end[:4]) + 1)
-    return dict(holidays.Thailand(years=years, language="th"))
+    return dict(holidays.Thailand(years=years, language="th", categories=("public", "government")))
 
 
 def build_dim_date(spark, start: str, end: str):
@@ -77,12 +82,12 @@ def build_dim_date(spark, start: str, end: str):
             d,
             int(d.strftime("%Y%m%d")),
             d.year, d.year + 543, (d.month - 1) // 3 + 1, d.month, MONTHS_TH[d.month - 1],
-            int(d.strftime("%V")), d.day, d.isoweekday(), DAYS_TH[d.weekday()],
+            d.isocalendar()[0], d.isocalendar()[1], d.day, d.isoweekday(), DAYS_TH[d.weekday()],
             d.weekday() >= 5, d in hol, hol.get(d),
             thai_season(d), season_year(d), d.month in HAZE_MONTHS, fiscal_year_th(d),
         ))
     schema = ("date DATE, date_key INT, year INT, year_be INT, quarter INT, month INT, "
-              "month_name_th STRING, iso_week INT, day_of_month INT, day_of_week INT, "
+              "month_name_th STRING, iso_year INT, iso_week INT, day_of_month INT, day_of_week INT, "
               "day_name_th STRING, is_weekend BOOLEAN, is_holiday BOOLEAN, holiday_name_th STRING, "
               "season_th STRING, season_year INT, is_haze_season BOOLEAN, fiscal_year_th INT")
     return (spark.createDataFrame(rows, schema)

@@ -54,16 +54,25 @@ def dedup(df):
 
 
 # 2) เขียนลง Silver แบบ MERGE (ทำทุกรอบที่มีข้อมูลใหม่จาก Bronze) -----------
-def upsert_to_silver(batch_df, batch_id):
-    updates = dedup(batch_df).withColumn("_updated_at", F.current_timestamp())
-    updates.createOrReplaceTempView("silver_updates")
+def merge_first_fetch(updates, target_table):
+    """MERGE แบบ "ครั้งแรกที่ดึงได้ชนะ" ทั้งในรอบเดียวกันและข้ามรอบ
+
+    แทนที่เฉพาะเมื่อแถวใหม่ถูกดึงมาก่อนแถวที่มีอยู่ (ไฟล์เก่าที่มาช้า) ค่าที่ดึงมาทีหลัง
+    จึงไม่ทับค่าแรก และ is_stale ไม่ถูกคำนวณใหม่จากการดึงรอบหลัง ผลจึงเหมือนกันไม่ว่าไฟล์
+    จะถูกประมวลผลทีละไฟล์ (รายชั่วโมง) หรือทีเดียวทั้งก้อน (backfill / reset checkpoint)
+    """
+    dedup(updates).createOrReplaceTempView("silver_updates")
     updates.sparkSession.sql(f"""
-        MERGE INTO {SILVER_TABLE} AS t
+        MERGE INTO {target_table} AS t
         USING silver_updates AS s
         ON t.station_id = s.station_id AND t.measured_at = s.measured_at
-        WHEN MATCHED AND t.row_hash <> s.row_hash THEN UPDATE SET *
+        WHEN MATCHED AND s.fetched_at < t.fetched_at THEN UPDATE SET *
         WHEN NOT MATCHED THEN INSERT *
     """)
+
+
+def upsert_to_silver(batch_df, batch_id):
+    merge_first_fetch(batch_df.withColumn("_updated_at", F.current_timestamp()), SILVER_TABLE)
 
 
 # 3) สร้างตาราง + รัน ------------------------------------------------------
@@ -83,7 +92,7 @@ CREATE TABLE IF NOT EXISTS {SILVER_TABLE} (
   aqi               INT,
   aqi_param         STRING,
   _source_file      STRING,
-  fetched_at        TIMESTAMP_NTZ COMMENT 'เวลาที่ดึงมาได้ครั้งแรก (เวลาไทย)',
+  fetched_at        TIMESTAMP_NTZ COMMENT 'เวลาที่ดึงมาได้ครั้งแรก (เวลาไทย) ค่าที่ดึงทีหลังไม่ทับ',
   fetch_lag_minutes INT,
   is_stale          BOOLEAN COMMENT 'TRUE = ค่าเก่าเกิน 3 ชม. ตอนดึงมา',
   row_hash          STRING,

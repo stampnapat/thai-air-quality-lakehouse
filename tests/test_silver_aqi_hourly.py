@@ -1,5 +1,8 @@
 from datetime import datetime
 
+import pytest
+from pyspark.sql import functions as F
+
 from notebook_loader import load_definitions
 
 nb = load_definitions("04_silver_aqi_hourly")
@@ -68,3 +71,39 @@ def test_row_hash_changes_only_when_values_change(spark):
     ]
     h = {r.station_id: r.row_hash for r in clean(spark, rows).collect()}
     assert h["a"] == h["b"] != h["c"]
+
+
+# --- MERGE into silver: the first fetch wins, whatever order files arrive in ---------
+
+def _run_batches(spark, table, batches):
+    """Apply each list of bronze rows as one micro-batch, in order, and return the table."""
+    spark.sql(f"DROP TABLE IF EXISTS {table}")
+    first = clean(spark, batches[0]).withColumn("_updated_at", F.current_timestamp())
+    first.limit(0).write.format("delta").saveAsTable(table)
+    for rows in batches:
+        nb["merge_first_fetch"](
+            clean(spark, rows).withColumn("_updated_at", F.current_timestamp()), table)
+    return {(r.station_id, r.measured_at.hour): r for r in spark.table(table).collect()}
+
+
+A = bronze_row("02t", "2026-11-23", "14:00", "35.6", "20261123_141500")  # first fetch
+B = bronze_row("02t", "2026-11-23", "14:00", "40.0", "20261123_151500")  # revised an hour later
+LATE = bronze_row("02t", "2026-11-23", "14:00", "41.0", "20261123_181500")  # revised > 3 h later
+
+
+@pytest.mark.parametrize("batches", [[[A, B]], [[A], [B]], [[B], [A]]],
+                         ids=["one batch", "hourly", "out of order"])
+def test_merge_keeps_first_fetch_regardless_of_batching(spark, batches):
+    row = _run_batches(spark, "merge_order", batches)[("02t", 14)]
+    assert (row.pm25, row.fetched_at.hour) == (35.6, 14)
+
+
+def test_late_revision_does_not_mark_fresh_reading_stale(spark):
+    row = _run_batches(spark, "merge_late", [[A], [LATE]])[("02t", 14)]
+    assert row.pm25 == 35.6 and row.is_stale is False
+
+
+def test_merge_inserts_new_hours(spark):
+    later_hour = bronze_row("02t", "2026-11-23", "15:00", "30.1", "20261123_151500")
+    out = _run_batches(spark, "merge_new", [[A], [later_hour]])
+    assert set(out) == {("02t", 14), ("02t", 15)}

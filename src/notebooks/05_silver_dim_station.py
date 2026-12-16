@@ -24,7 +24,12 @@ def province_from_area(area_th, station_type):
 
 
 def prepare_stations(df):
-    """Bronze -> ข้อมูลสถานีล่าสุด 1 แถวต่อสถานี + ลายนิ้วมือ (attr_hash)"""
+    """Bronze -> จุดเริ่มของแต่ละช่วงข้อมูลสถานี (1 แถว = 1 เวอร์ชันที่เห็นใน batch นี้)
+
+    batch หนึ่งอาจมีหลายไฟล์ (รอบแรก, รันซ้ำ, ชั่วโมงที่พลาด) ถ้าสถานีย้ายหลายครั้งใน batch
+    เดียว ต้องเก็บทุกช่วง ไม่ใช่แค่ล่าสุด แถวที่คืนมาคือแถวแรกของแต่ละช่วงที่ attr_hash ไม่เปลี่ยน
+    (gaps-and-islands) valid_from จึงเป็นไฟล์แรกที่เห็นข้อมูลชุดนั้น และ run_no เรียงช่วงตามเวลา
+    """
     stations = (
         df.select(
             F.col("stationID").alias("station_id"),
@@ -42,9 +47,14 @@ def prepare_stations(df):
         .drop("fetched_str")
         .filter(F.col("station_id").isNotNull() & F.col("valid_from").isNotNull())
         .withColumn("attr_hash", F.sha2(F.to_json(F.struct(*TRACKED_COLS)), 256))
+        .dropDuplicates(["station_id", "valid_from"])
     )
-    latest = Window.partitionBy("station_id").orderBy(F.col("valid_from").desc())
-    return stations.withColumn("rn", F.row_number().over(latest)).filter("rn = 1").drop("rn")
+    by_time = Window.partitionBy("station_id").orderBy("valid_from")
+    starts = (stations
+              .withColumn("prev_hash", F.lag("attr_hash").over(by_time))
+              .filter(F.col("prev_hash").isNull() | (F.col("prev_hash") != F.col("attr_hash")))
+              .drop("prev_hash"))
+    return starts.withColumn("run_no", F.row_number().over(by_time))
 
 
 # 2) SCD Type 2 ด้วย MERGE (ท่า merge_key) -----------------------------------
@@ -74,11 +84,19 @@ def scd2_merge(updates, target_table):
     """)
 
 
-def upsert_dim_station(batch_df, batch_id):
-    scd2_merge(prepare_stations(batch_df), DIM_TABLE)
+def upsert_dim_station(batch_df, batch_id, target_table=None):
+    """ใส่ทีละช่วงตามลำดับเวลา: MERGE หนึ่งครั้งรับได้แค่ 1 แถวต่อสถานี"""
+    target_table = target_table or DIM_TABLE
+    runs = prepare_stations(batch_df).cache()
+    n_runs = runs.agg(F.max("run_no")).first()[0] or 0
+    for run_no in range(1, n_runs + 1):
+        scd2_merge(runs.filter(F.col("run_no") == run_no).drop("run_no"), target_table)
+    runs.unpersist()
 
 
 # 3) สร้างตาราง + รัน --------------------------------------------------------
+# 04 กับ 05 รันขนานกัน จึงต้องสร้าง volume ของ checkpoint เองด้วย ไม่รอ 04
+spark.sql(f"CREATE VOLUME IF NOT EXISTS {CATALOG}.silver.checkpoints")
 spark.sql(f"""
 CREATE TABLE IF NOT EXISTS {DIM_TABLE} (
   station_sk    BIGINT GENERATED ALWAYS AS IDENTITY COMMENT 'surrogate key: 1 เลข = 1 เวอร์ชัน',
