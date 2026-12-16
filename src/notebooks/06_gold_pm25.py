@@ -21,26 +21,38 @@ print("catalog:", CATALOG)
 # MAGIC   FROM silver.dim_station
 # MAGIC ),
 # MAGIC hourly AS (
-# MAGIC   -- จับคู่ค่าที่วัด กับข้อมูลสถานี "เวอร์ชันที่ใช้อยู่ ณ เวลาที่วัด" (as-of join)
+# MAGIC   -- จับคู่ค่าที่วัด กับข้อมูลสถานี "เวอร์ชันที่ใช้อยู่ตอนที่ดึงค่านั้นมา" (as-of join)
+# MAGIC   -- เทียบด้วย fetched_at เพราะ valid_from ของ dim_station คือเวลาที่ดึงไฟล์ที่เห็นการเปลี่ยน
+# MAGIC   -- ค่าที่มากับไฟล์เดียวกันจึงได้เวอร์ชันเดียวกัน (measured_at เร็วกว่า ~15 นาที จะได้เวอร์ชันเก่า)
 # MAGIC   SELECT s.station_id, d.station_sk, d.name_th, d.province_th, d.station_type,
-# MAGIC          d.lat, d.lon, s.measured_date, s.pm25
+# MAGIC          d.lat, d.lon, s.measured_at, s.measured_date, s.pm25
 # MAGIC   FROM silver.aqi_hourly s
 # MAGIC   JOIN dim d
 # MAGIC     ON  s.station_id = d.station_id
-# MAGIC     AND s.measured_at >= d.effective_from
-# MAGIC     AND (d.valid_to IS NULL OR s.measured_at < d.valid_to)
+# MAGIC     AND s.fetched_at >= d.effective_from
+# MAGIC     AND (d.valid_to IS NULL OR s.fetched_at < d.valid_to)
 # MAGIC   WHERE s.pm25 IS NOT NULL
 # MAGIC     AND NOT s.is_stale
 # MAGIC )
-# MAGIC SELECT station_id, station_sk, name_th, province_th, station_type, lat, lon, measured_date,
+# MAGIC -- 1 แถวต่อ (สถานี, วัน) เสมอ: ค่าเฉลี่ยและความครบของวันคิดจากทุกชั่วโมงของสถานี
+# MAGIC -- ถ้าสถานีเปลี่ยนข้อมูลกลางวัน (รถเคลื่อนที่ย้ายที่) ใช้เวอร์ชันของค่าล่าสุดของวันนั้น
+# MAGIC SELECT station_id,
+# MAGIC        MAX_BY(station_sk, measured_at)   AS station_sk,
+# MAGIC        MAX_BY(name_th, measured_at)      AS name_th,
+# MAGIC        MAX_BY(province_th, measured_at)  AS province_th,
+# MAGIC        MAX_BY(station_type, measured_at) AS station_type,
+# MAGIC        MAX_BY(lat, measured_at)          AS lat,
+# MAGIC        MAX_BY(lon, measured_at)          AS lon,
+# MAGIC        measured_date,
 # MAGIC        CAST(date_format(measured_date, 'yyyyMMdd') AS INT) AS date_key,  -- FK -> silver.dim_date
 # MAGIC        ROUND(AVG(pm25), 1) AS pm25_avg,
 # MAGIC        MAX(pm25)           AS pm25_max,
 # MAGIC        COUNT(*)            AS hours_with_data,
 # MAGIC        COUNT(*) >= 18      AS is_complete_day,
-# MAGIC        AVG(pm25) > 37.5    AS exceeds_standard
+# MAGIC        -- เทียบค่าที่ปัดแล้ว ให้ตรงกับ pm25_avg ที่แสดง, alert และ dashboard
+# MAGIC        ROUND(AVG(pm25), 1) > 37.5 AS exceeds_standard
 # MAGIC FROM hourly
-# MAGIC GROUP BY ALL
+# MAGIC GROUP BY station_id, measured_date
 
 # COMMAND ----------
 

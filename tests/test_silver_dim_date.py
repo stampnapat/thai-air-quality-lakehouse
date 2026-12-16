@@ -60,3 +60,18 @@ def test_working_day_and_haze_flags(dim):
     assert dim[date(2026, 4, 20)].is_working_day
     assert dim[date(2026, 4, 30)].is_haze_season and not dim[date(2026, 5, 1)].is_haze_season
     assert dim[date(2025, 12, 31)].holiday_name_th == "วันสิ้นปี"
+
+
+def test_government_holidays_are_included():
+    hol = nb["thai_holidays"]("2026-01-01", "2026-12-31")
+    assert hol[date(2026, 5, 13)] == "วันพืชมงคล"  # Royal Ploughing Ceremony (government category)
+
+
+def test_cabinet_holiday_from_newer_library_release():
+    # Announced late 2026; present from holidays 0.111. Pinning 0.109 missed it.
+    assert date(2026, 12, 16) in nb["thai_holidays"]("2026-01-01", "2026-12-31")
+
+
+def test_iso_week_comes_with_its_iso_year(dim):
+    r = dim[date(2025, 12, 29)]  # Monday of ISO week 2026-W01
+    assert (r.year, r.iso_year, r.iso_week) == (2025, 2026, 1)
