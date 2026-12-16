@@ -70,3 +70,19 @@ def test_exceeds_standard_matches_the_rounded_average(gold):
     s2 = station["s2"]
     assert s2.pm25_avg == 37.5 and s2.exceeds_standard is False
     assert province["ลำพูน"].n_stations_exceed == 0
+
+
+def test_latest_map_hides_stations_whose_sensor_went_quiet(spark, gold):
+    from datetime import timezone
+
+    latest_sql = sql_cells("06_gold_pm25")[2]
+    now = datetime.now(timezone(timedelta(hours=7))).replace(tzinfo=None, minute=0, second=0,
+                                                              microsecond=0)
+    rows = [("s2", now - timedelta(hours=1), now.date(), 25.0, now, False),          # fresh
+            ("m1", now - timedelta(days=14), (now - timedelta(days=14)).date(), 88.0,  # dead sensor
+             now - timedelta(days=14), False)]
+    spark.createDataFrame(rows, HOURLY_SCHEMA).write.format("delta").mode("append") \
+        .saveAsTable("silver.aqi_hourly")
+    spark.sql(latest_sql)
+    got = {r.station_id: r.pm25 for r in spark.table("gold.pm25_latest").collect()}
+    assert got == {"s2": 25.0}

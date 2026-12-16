@@ -40,7 +40,7 @@ flowchart TB
     end
     subgraph SRV[Serving]
         H[AI/BI Dashboard]
-        I[SQL Alert<br/>province &gt; 37.5 µg/m³]
+        I[SQL Alert<br/>province &gt; 37.5 µg/m³ yesterday]
     end
     A -->|hourly · fixed TLS chain| B
     B -->|Auto Loader| C
@@ -86,7 +86,7 @@ A Databricks Job runs the pipeline every hour at :15 (Bangkok time). It has 5 se
 | Silver | `silver.dim_date` | 1 row per day (2025 to end of next year) | `date_key` (yyyymmdd), Buddhist year, ISO year + ISO week, Thai holidays incl. lunar and substitution days and the Royal Ploughing Ceremony, TMD season, haze season (Jan–Apr), Thai fiscal year, `is_working_day` |
 | Gold | `gold.pm25_station_daily` | station × day | As-of join to the station version that was valid at measurement time; `is_complete_day` (≥ 18 h) |
 | Gold | `gold.pm25_province_daily` | province × day | Average of station averages, stations over the standard, worst station |
-| Gold | `gold.pm25_latest` | station | Latest reading, with Thai PCD colour band |
+| Gold | `gold.pm25_latest` | station | Latest reading from the last 3 hours, with Thai PCD colour band (a station whose sensor went quiet drops off the map) |
 | Silver/Gold | `pm25_model_hourly`, `pm25_model_province_daily`, `pm25_measured_vs_model` | — | Model backfill, kept **separate** from measured data |
 | Gold | `gold.pm25_model_province_season` | province × season | Model PM2.5 by TMD season and haze season, joined through `dim_date` |
 
@@ -136,7 +136,7 @@ From the first 8 hourly files, Bronze had 1,440 rows and Silver kept 1,002, with
 ## Engineering notes
 
 - **Broken TLS chain on the source API.** Air4Thai serves a Let's Encrypt certificate but sends the wrong intermediate certificates, so `requests` fails with `CERTIFICATE_VERIFY_FAILED`. Instead of disabling verification (`verify=False`), the ingest notebook downloads the missing Let's Encrypt intermediates and checks their **SHA-256 fingerprints**. It then appends them to the `certifi` bundle and passes that bundle to `verify=`.
-- **Idempotent at every layer.** Auto Loader checkpoints, `availableNow` triggers, and `MERGE` with `row_hash`/`attr_hash` mean any task can be re-run with no duplicates and no needless updates.
+- **Idempotent from Silver up.** Auto Loader checkpoints, `availableNow` triggers, and `MERGE` mean any Silver or Gold task can be re-run with no duplicates. Bronze is append-only by design: re-running the ingest notebook lands a new file, and Silver removes the repeat.
 - **As-of joins everywhere.** Gold tables join each reading to the station version valid when it was fetched (model tables: at that hour), so a mobile station that moves counts in the province it was in at the time. `pm25_station_daily` stays one row per station and day; a station that moves mid-day takes the version of its last reading.
 - **Out-of-order safe SCD2.** The dimension `MERGE` uses the merge-key trick (`UNION ALL` of updates with a `NULL` key) and ignores versions older than the current one.
 - **Auto Loader gotcha.** With `inferColumnTypes=false`, the nested `stations` array is inferred as a STRING and `explode` fails. The fix was to enable type inference (leaf values stay strings because Air4Thai quotes numbers) and reset the schema location.

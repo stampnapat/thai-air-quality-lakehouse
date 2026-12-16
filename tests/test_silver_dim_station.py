@@ -83,3 +83,8 @@ def test_scd2_all_files_in_one_batch_keeps_every_move(spark):
 
 def test_scd2_replay_is_idempotent(spark):
     assert _history(spark, "dim_replay", [MOVES, MOVES, MOVES[1:3]]) == EXPECTED
+
+
+def test_bad_coordinates_become_null(spark):
+    out = prepare(spark, [station("x", "N/A", "20261123_141500")]).first()
+    assert out.lat is None and out.lon == 99.5

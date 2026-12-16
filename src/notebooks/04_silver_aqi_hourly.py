@@ -13,9 +13,17 @@ STALE_MINUTES = 180  # ค่าที่เก่าเกิน 3 ชม. ต�
 
 # 1) กฎทำความสะอาด ---------------------------------------------------------
 def to_number(col_name, dtype="double"):
-    """แปลงข้อความเป็นตัวเลข ถ้าติดลบ (เช่น -1) หรือแปลงไม่ได้ ให้เป็น NULL"""
-    v = F.col(col_name).cast(dtype)
+    """แปลงข้อความเป็นตัวเลข ถ้าติดลบ (เช่น -1) หรือแปลงไม่ได้ ให้เป็น NULL
+
+    ใช้ try_cast เพราะ Spark 4 / serverless เปิด ANSI: cast ธรรมดาเจอ "N/A" แล้ว error ทั้ง batch
+    """
+    v = F.expr(f"try_cast({col_name} AS {dtype})")
     return F.when(v >= 0, v)
+
+
+def to_ntz(expr, fmt):
+    """ข้อความ -> TIMESTAMP_NTZ (เวลาไทย) ถ้ารูปแบบผิดให้เป็น NULL แทนการ error"""
+    return F.expr(f"CAST(try_to_timestamp({expr}, '{fmt}') AS TIMESTAMP_NTZ)")
 
 
 def clean_bronze(df):
@@ -23,8 +31,7 @@ def clean_bronze(df):
     return (
         df.select(
             F.col("stationID").alias("station_id"),
-            F.expr("to_timestamp_ntz(concat(AQILast.date, ' ', AQILast.time), 'yyyy-MM-dd HH:mm')").alias("measured_at"),
-            F.to_date("AQILast.date").alias("measured_date"),
+            to_ntz("concat(AQILast.date, ' ', AQILast.time)", "yyyy-MM-dd HH:mm").alias("measured_at"),
             to_number("AQILast.PM25.value").alias("pm25"),
             to_number("AQILast.PM25.aqi", "int").alias("pm25_aqi"),
             to_number("AQILast.PM10.value").alias("pm10"),
@@ -37,7 +44,8 @@ def clean_bronze(df):
             F.regexp_extract("_source_file", r"(\d{8}_\d{6})", 1).alias("fetched_str"),
             "_source_file",
         )
-        .withColumn("fetched_at", F.expr("to_timestamp_ntz(fetched_str, 'yyyyMMdd_HHmmss')"))
+        .withColumn("measured_date", F.to_date("measured_at"))
+        .withColumn("fetched_at", to_ntz("fetched_str", "yyyyMMdd_HHmmss"))
         .withColumn("fetch_lag_minutes", F.expr("CAST(timestampdiff(MINUTE, measured_at, fetched_at) AS INT)"))
         .withColumn("is_stale", F.col("fetch_lag_minutes") > STALE_MINUTES)
         .withColumn("row_hash", F.sha2(F.to_json(F.struct(

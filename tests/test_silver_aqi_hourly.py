@@ -107,3 +107,14 @@ def test_merge_inserts_new_hours(spark):
     later_hour = bronze_row("02t", "2026-11-23", "15:00", "30.1", "20261123_151500")
     out = _run_batches(spark, "merge_new", [[A], [later_hour]])
     assert set(out) == {("02t", 14), ("02t", 15)}
+
+
+def test_unparseable_values_become_null_instead_of_failing_the_batch(spark):
+    # Spark 4 and serverless run with ANSI on: a plain CAST('N/A' AS DOUBLE) raises.
+    rows = [bronze_row("a", "2026-11-23", "14:00", "N/A", "20261123_141500", pm10=""),
+            bronze_row("b", "2026-13-45", "14:00", "20", "20261123_141500"),   # broken date
+            bronze_row("c", "2026-11-23", "14:00", "20", "not_a_timestamp")]
+    out = {r.station_id: r for r in clean(spark, rows).collect()}
+    assert out["a"].pm25 is None and out["a"].pm10 is None
+    assert "b" not in out                      # no measured_at -> dropped, batch survives
+    assert out["c"].fetched_at is None and out["c"].is_stale is None
